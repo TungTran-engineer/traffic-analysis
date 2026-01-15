@@ -1,0 +1,7 @@
+PS D:\luubt\NghienCuKhoaHoc\Traffic-management-system> streamlit run multi_vehicle_counter.py
+(camera)
+
+PS D:\luubt\NghienCuKhoaHoc\Traffic-management-system> streamlit run home.py
+(dashboard)
+
+CHẠY SQL bằng XAMPP mới chạy được 2 dòng trên chỉ cần ấn start SQL
