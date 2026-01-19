@@ -5,66 +5,70 @@ import mysql.connector
 from ultralytics import YOLO
 
 # ================== LOAD MODEL (OPENVINO) ==================
-model = YOLO("model N/openvino models/best_openvino_model")
+try:
+    model_path = "model N/openvino models/best_openvino_model"
+    model = YOLO(model_path)
+    print(f"Đã load model OpenVINO thành công: {model_path}")
+except Exception as e:
+    print("LỖI load model:", str(e))
+    exit(1)
 
-VEHICLE_CLASSES = [0, 1]   # 0: car, 1: Motor
+VEHICLE_CLASSES = [0, 1]  # 0: car, 1: motor
 
 # ================== DATABASE ==================
-db = mysql.connector.connect(
-    host="localhost",
-    user="root",
-    password="",
-    database="giao_thong_thong_minh"
-)
-cursor = db.cursor()
+try:
+    db = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="",
+        database="giao_thong_thong_minh",
+        connection_timeout=10
+    )
+    cursor = db.cursor()
+    print("Kết nối MySQL OK")
+except mysql.connector.Error as err:
+    print("LỖI DB:", err)
+    exit(1)
 
 # ================== VIDEO ==================
 video_paths = ["lane1.mp4", "lane2.mp4", "lane3.mp4", "lane4.mp4"]
 videos = [cv2.VideoCapture(v) for v in video_paths]
 
-# ================== REGION & LINE ==================
-COUNT_LINE_RATIO = 0.65
-SAVE_INTERVAL = 30
-
-REGIONS_RATIO = [
-    [(0.1,0.8),(0.1,0.55),(0.4,0.35),(0.6,0.35),(0.55,0.8)],
-    [(0.12,0.82),(0.12,0.55),(0.42,0.35),(0.62,0.35),(0.58,0.82)],
-    [(0.15,0.85),(0.15,0.6),(0.45,0.4),(0.65,0.4),(0.6,0.85)],
-    [(0.18,0.88),(0.18,0.62),(0.48,0.42),(0.68,0.42),(0.63,0.88)]
-]
+# ================== CONFIG ==================
+COUNT_LINE_RATIO = 0.65          # Vị trí đường đếm ngang (65% chiều cao từ trên xuống)
+SAVE_INTERVAL = 30               # Lưu DB mỗi 30 giây
 
 # ================== TRACKING ==================
-vehicles = [{} for _ in range(4)]
-vehicle_ids = [0]*4
-
-forward = [0]*4
-backward = [0]*4
-last_f = [0]*4
-last_b = [0]*4
-
+vehicles = [{} for _ in range(4)]      # Lưu tâm xe theo lane
+vehicle_ids = [0] * 4                  # ID xe mới
+forward = [0] * 4                      # Xe đi thuận (từ trên xuống dưới)
+backward = [0] * 4                     # Xe đi ngược (từ dưới lên trên)
+last_f = [0] * 4
+last_b = [0] * 4
 last_save = time.time()
 
 def center(box):
-    x1,y1,x2,y2 = box
-    return int((x1+x2)/2), int((y1+y2)/2)
+    x1, y1, x2, y2 = box
+    return int((x1 + x2)/2), int((y1 + y2)/2)
 
 # ================== MAIN LOOP ==================
+print("Bắt đầu xử lý... Nhấn Enter để thoát.")
 while True:
     for i in range(4):
         ret, frame = videos[i].read()
         if not ret:
-            continue
+            videos[i].set(cv2.CAP_PROP_POS_FRAMES, 0)  # loop lại video
+            ret, frame = videos[i].read()
+            if not ret:
+                continue
 
         h, w = frame.shape[:2]
         count_line_y = int(h * COUNT_LINE_RATIO)
 
-        region = np.array([
-            (int(x*w), int(y*h)) for x,y in REGIONS_RATIO[i]
-        ])
+        # Vẽ đường đếm ngang màu xanh biển (bạn gọi là xanh biển, mình dùng (255, 0, 0) là xanh dương đậm)
+        cv2.line(frame, (0, count_line_y), (w, count_line_y), (255, 0, 0), 3)  # thickness=3 để nổi hơn
 
-        cv2.polylines(frame, [region], True, (0,255,0), 2)
-        cv2.line(frame, (0,count_line_y), (w,count_line_y), (255,0,0), 2)
-
+        # Detect xe
         results = model(frame, conf=0.4, iou=0.5, verbose=False)[0]
         current = {}
 
@@ -73,81 +77,87 @@ while True:
                 continue
 
             c = center(box.cpu().numpy())
-            if cv2.pointPolygonTest(region, c, False) < 0:
-                continue
 
+            # Không còn lọc polygon nữa → tất cả xe đều được theo dõi
             matched = False
             for vid, prev in vehicles[i].items():
-                if abs(c[0]-prev[0]) < 40 and abs(c[1]-prev[1]) < 40:
+                if abs(c[0] - prev[0]) < 40 and abs(c[1] - prev[1]) < 40:
                     current[vid] = c
                     matched = True
 
-                    if prev[1] < count_line_y <= c[1]:
-                        backward[i] += 1
-                    elif prev[1] > count_line_y >= c[1]:
+                    # Đếm khi tâm xe vượt qua đường line
+                    if prev[1] < count_line_y <= c[1]:      # từ trên xuống dưới → thuận
                         forward[i] += 1
+                    elif prev[1] > count_line_y >= c[1]:    # từ dưới lên trên → ngược
+                        backward[i] += 1
                     break
 
             if not matched:
                 current[vehicle_ids[i]] = c
                 vehicle_ids[i] += 1
 
-            cv2.rectangle(frame,
-                (int(box[0]),int(box[1])),
-                (int(box[2]),int(box[3])),
-                (255,255,0),2)
+            # Vẽ bounding box
+            x1, y1, x2, y2 = map(int, box)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 255, 0), 2)  # vàng nhạt
 
         vehicles[i] = current
 
-        cv2.putText(frame,f"LAN {i+1}",(20,40),
-                    cv2.FONT_HERSHEY_SIMPLEX,1,(0,255,255),2)
-        cv2.putText(frame,f"THUAN: {forward[i]}",(20,80),
-                    cv2.FONT_HERSHEY_SIMPLEX,0.8,(0,0,255),2)
-        cv2.putText(frame,f"NGUOC: {backward[i]}",(20,110),
-                    cv2.FONT_HERSHEY_SIMPLEX,0.8,(255,0,0),2)
+        # Hiển thị thông tin lane
+        cv2.putText(frame, f"LANE {i+1}", (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
+        cv2.putText(frame, f"THUAN: {forward[i]}", (20, 80),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)   # đỏ cho thuận
+        cv2.putText(frame, f"NGUOC: {backward[i]}", (20, 110),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 0, 0), 2)  # xanh dương cho ngược
 
         cv2.imshow(f"Lane {i+1}", frame)
 
-    # ================== SAVE DB ==================
+    # ================== SAVE TO DB ==================
     if time.time() - last_save >= SAVE_INTERVAL:
         values = []
         for i in range(4):
-            f = max(0, forward[i] - last_f[i])
-            b = max(0, backward[i] - last_b[i])
-            values.extend([f, b])
+            f_delta = max(0, forward[i] - last_f[i])
+            b_delta = max(0, backward[i] - last_b[i])
+            values.extend([f_delta, b_delta])
             last_f[i], last_b[i] = forward[i], backward[i]
 
-        cursor.execute("""
-            INSERT INTO dem_xe_lan (
-                lane1_thuan,lane1_nguoc,
-                lane2_thuan,lane2_nguoc,
-                lane3_thuan,lane3_nguoc,
-                lane4_thuan,lane4_nguoc
-            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-        """, tuple(values))
-        db.commit()
+        try:
+            cursor.execute("""
+                INSERT INTO dem_xe_lan (
+                    lane1_thuan, lane1_nguoc,
+                    lane2_thuan, lane2_nguoc,
+                    lane3_thuan, lane3_nguoc,
+                    lane4_thuan, lane4_nguoc
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+            """, tuple(values))
+            db.commit()
 
-        # ===== GIỮ TỐI ĐA 30 DÒNG =====
-        cursor.execute("""
-            DELETE FROM dem_xe_lan
-            WHERE id NOT IN (
-                SELECT id FROM (
-                    SELECT id FROM dem_xe_lan
-                    ORDER BY created_at DESC
-                    LIMIT 30
-                ) x
-            )
-        """)
-        db.commit()
+            # Giữ tối đa 30 dòng mới nhất
+            cursor.execute("""
+                DELETE FROM dem_xe_lan
+                WHERE id NOT IN (
+                    SELECT id FROM (
+                        SELECT id FROM dem_xe_lan
+                        ORDER BY created_at DESC
+                        LIMIT 30
+                    ) x
+                )
+            """)
+            db.commit()
 
-        print("Đã lưu:", values)
+            print(f"[{time.strftime('%H:%M:%S')}] Đã lưu: {values}")
+        except Exception as e:
+            print("Lỗi lưu DB:", e)
+
         last_save = time.time()
 
-    if cv2.waitKey(1) == 13:
+    if cv2.waitKey(1) & 0xFF == 13:  # Nhấn Enter để thoát
         break
 
-# ================== CLEAN ==================
-for v in videos: v.release()
+# ================== CLEAN UP ==================
+for v in videos:
+    v.release()
 cv2.destroyAllWindows()
 cursor.close()
 db.close()
+print("Đóng chương trình xong.")
